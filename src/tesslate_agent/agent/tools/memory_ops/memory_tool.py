@@ -34,13 +34,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
 import logging
 import os
 import re
 import tempfile
+import weakref
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+    import msvcrt
+else:
+    msvcrt = None  # type: ignore[assignment]
 
 from tesslate_agent.agent.tools.output_formatter import error_output, success_output
 from tesslate_agent.agent.tools.registry import Tool, ToolCategory
@@ -175,14 +183,50 @@ def _normalize_body(body: str) -> str:
 # File locking (shared / exclusive) with sync I/O routed through a thread
 # =============================================================================
 
+_ASYNC_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[Path, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_async_lock(path: Path) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    loop_locks = _ASYNC_LOCKS.get(loop)
+    if loop_locks is None:
+        loop_locks = {}
+        _ASYNC_LOCKS[loop] = loop_locks
+    resolved = path.resolve()
+    lock = loop_locks.get(resolved)
+    if lock is None:
+        lock = asyncio.Lock()
+        loop_locks[resolved] = lock
+    return lock
+
+
+def _acquire_fd_lock(fd: int, exclusive: bool) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        return
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+
+
+def _release_fd_lock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
 
 class _LockedFile:
-    """Context manager holding an fcntl lock on an open file object."""
+    """Context manager holding a cross-platform lock on an open file object."""
 
-    def __init__(self, path: Path, mode: str, lock_op: int):
+    def __init__(self, path: Path, mode: str, exclusive: bool):
         self._path = path
         self._mode = mode
-        self._lock_op = lock_op
+        self._exclusive = exclusive
         self._fh = None
 
     def __enter__(self):
@@ -190,7 +234,7 @@ class _LockedFile:
         # "r", "r+", "w" or "a".
         self._fh = open(self._path, self._mode, encoding="utf-8")
         try:
-            fcntl.flock(self._fh.fileno(), self._lock_op)
+            _acquire_fd_lock(self._fh.fileno(), self._exclusive)
         except OSError:
             self._fh.close()
             self._fh = None
@@ -202,7 +246,7 @@ class _LockedFile:
             return False
         try:
             with contextlib.suppress(OSError):
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+                _release_fd_lock(self._fh.fileno())
         finally:
             self._fh.close()
             self._fh = None
@@ -212,26 +256,22 @@ class _LockedFile:
 @contextlib.asynccontextmanager
 async def _with_file_lock(path: Path, mode: str):
     """
-    Async context manager yielding an open file object under a POSIX
-    ``flock`` held for the duration of the ``with`` block. ``mode`` uses
-    the standard Python file-mode strings; ``"r"`` takes a shared lock,
-    anything else takes an exclusive lock.
+    Async context manager yielding an open file object under a file lock
+    held for the duration of the ``with`` block. ``mode`` uses the
+    standard Python file-mode strings; ``"r"`` takes a shared lock (when
+    supported by the OS), anything else takes an exclusive lock.
 
     All blocking operations are dispatched to a worker thread so that the
     asyncio event loop remains responsive even under heavy contention.
     """
-    if mode == "r":
-        lock_op = fcntl.LOCK_SH
-    else:
-        lock_op = fcntl.LOCK_EX
+    locked = _LockedFile(path, mode, exclusive=(mode != "r"))
 
-    locked = _LockedFile(path, mode, lock_op)
-
-    fh = await asyncio.to_thread(locked.__enter__)
-    try:
-        yield fh
-    finally:
-        await asyncio.to_thread(locked.__exit__, None, None, None)
+    async with _get_async_lock(path):
+        fh = await asyncio.to_thread(locked.__enter__)
+        try:
+            yield fh
+        finally:
+            await asyncio.to_thread(locked.__exit__, None, None, None)
 
 
 # =============================================================================
@@ -411,7 +451,7 @@ async def _with_file_lock_for_write(path: Path):
         parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            _acquire_fd_lock(fd, exclusive=True)
         except OSError:
             os.close(fd)
             raise
@@ -425,16 +465,17 @@ async def _with_file_lock_for_write(path: Path):
 
     def _release(fd: int) -> None:
         with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            _release_fd_lock(fd)
         with contextlib.suppress(OSError):
             os.close(fd)
 
-    fd = await asyncio.to_thread(_open_lock)
-    try:
-        existing = await asyncio.to_thread(_read_existing)
-        yield existing
-    finally:
-        await asyncio.to_thread(_release, fd)
+    async with _get_async_lock(lock_path):
+        fd = await asyncio.to_thread(_open_lock)
+        try:
+            existing = await asyncio.to_thread(_read_existing)
+            yield existing
+        finally:
+            await asyncio.to_thread(_release, fd)
 
 
 async def _atomic_write(path: Path, content: str) -> None:
