@@ -28,11 +28,11 @@ def memory_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def memory_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Isolated HOME so ``scope='global'`` does not touch the real filesystem."""
+    """Isolated HOME/USERPROFILE so ``scope='global'`` does not touch the real filesystem."""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    # ``Path.home()`` respects HOME on POSIX.
+    monkeypatch.setenv("USERPROFILE", str(home))
     return home
 
 
